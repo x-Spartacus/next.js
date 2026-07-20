@@ -16,13 +16,14 @@ use std::{
     pin::Pin,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
 use auto_hash_map::{AutoMap, AutoSet};
+pub use gc::TtlCounter;
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
@@ -66,8 +67,8 @@ use crate::{
             AggregationUpdateJob, AggregationUpdateQueue, ChildExecuteContext,
             CleanupOldEdgesOperation, ConnectChildOperation, ExecuteContext, ExecuteContextImpl,
             LeafDistanceUpdateQueue, Operation, OutdatedEdge, TaskGuard, TaskType, TaskTypeRef,
-            connect_children, get_aggregation_number, get_uppers, make_task_dirty_internal,
-            prepare_new_children,
+            capture_all_outgoing_edges, connect_children, get_aggregation_number, get_uppers,
+            make_task_dirty_internal, prepare_new_children,
         },
         snapshot_coordinator::{OperationGuard, SnapshotCoordinator},
         storage::Storage,
@@ -78,6 +79,7 @@ use crate::{
         ActivenessState, CellRef, CollectibleRef, CollectiblesRef, Dirtyness, InProgressCellState,
         InProgressState, InProgressStateInner, OutputValue, TransientTask,
     },
+    database::db_versioning::gc_enabled_from_env,
     error::TaskError,
     kv_backing_storage::TurboBackingStorage,
     utils::{
@@ -91,6 +93,13 @@ use crate::{
 /// If the number of dependent tasks exceeds this threshold,
 /// the operation will be parallelized.
 const DEPENDENT_TASKS_DIRTY_PARALLELIZATION_THRESHOLD: usize = 10000;
+
+/// How long a GC root may go un-anchored before it is collected. A root that is not observed
+/// anchored (no persistent parent, no pin/transient reference) in any GC pass for this long is
+/// treated as a cross-session orphan and its subtree is reclaimed. The grace period tolerates
+/// transient absences — e.g. switching git branches away from and back to a route within the window
+/// keeps its warm cache. Overridable in tests/debugging via `TURBO_ENGINE_GC_ROOT_TTL_MS`.
+const GC_ROOT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Priority used to re-schedule a task that became stale during execution.
 ///
@@ -147,6 +156,18 @@ pub struct BackendOptions {
     /// This reclaims memory by clearing persisted data that can be re-loaded from disk on demand.
     /// This is an EXPERIMENTAL FEATURE under development
     pub eviction_mode: EvictionMode,
+
+    /// Overrides whether the reference-counting GC runs for this backend. `None` (default) derives
+    /// it from the `TURBO_ENGINE_GC` env var; `Some` forces it on/off (used by tests to run GC
+    /// — and persist the roots map — deterministically without racing the process-global env).
+    /// The debug eviction-safety check in the constructor still applies.
+    ///
+    /// **Tests only, and only with a throwaway database.** The env var also selects the database
+    /// *directory* (`-gc` suffix, see `db_versioning::GC_VERSION_SUFFIX`), and this override does
+    /// not: it deliberately decouples the two, so forcing GC on against a directory chosen for a
+    /// non-GC run is exactly the mismatch the suffix exists to prevent. Safe in tests because each
+    /// supplies its own fresh temp dir; never set this on a real cache path.
+    pub gc: Option<bool>,
 }
 
 impl Default for BackendOptions {
@@ -158,6 +179,7 @@ impl Default for BackendOptions {
             num_workers: None,
             small_preallocation: false,
             eviction_mode: EvictionMode::Off,
+            gc: None,
         }
     }
 }
@@ -228,6 +250,25 @@ pub struct TurboTasksBackend {
 
     backing_storage: TurboBackingStorage,
 
+    /// Test-only override of the GC root TTL, in milliseconds; `u64::MAX` means "unset" (use
+    /// [`GC_ROOT_TTL`] / the `TURBO_ENGINE_GC_ROOT_TTL_MS` env). A per-backend field rather than
+    /// the process-global env so parallel tests don't race each other. See
+    /// `set_gc_root_ttl_for_testing`.
+    gc_root_ttl_override_ms: AtomicU64,
+
+    /// `true` until the first GC pass of this session runs. Only that pass may demote a live root
+    /// to `TtlCounter::FirstStale` — GC runs many times per session (on the snapshot cadence), and
+    /// a single pass can easily miss a root that is still live (evicted, or not yet re-requested).
+    /// Demoting on every pass would make the TTL measure idleness within a session rather than
+    /// "was not live in a whole session". See `gc_roots_refresh_and_age_out`.
+    first_gc_pass_of_session: AtomicBool,
+
+    /// Test-only: number of GC passes that produced a roots map to write (i.e. did *not* skip the
+    /// `GcRoots` rewrite because the set was unchanged). Lets a test assert the skip actually
+    /// happens — comparing the persisted set can't, since an unchanged set looks identical whether
+    /// it was rewritten or not. See `gc_roots_writes_for_testing`.
+    gc_roots_writes: AtomicU64,
+
     #[cfg(feature = "verify_aggregation_graph")]
     root_tasks: Mutex<FxHashSet<TaskId>>,
 }
@@ -252,15 +293,23 @@ impl TurboTasksBackend {
             .next_free_task_id()
             .expect("Failed to get task id");
 
-        let mut gc_enabled = std::env::var_os("TURBO_ENGINE_GC")
-            .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
+        // An explicit `options.gc` wins over the env var, so a test can run GC (and persist the
+        // roots map) deterministically without mutating a process-global that every other test in
+        // the binary shares.
+        //
+        // The env-var path goes through `gc_enabled_from_env` — the same function that decides
+        // whether the database directory gets the `-gc` suffix. The two must agree: running GC
+        // against a database written without it would collect live top-level tasks, since they were
+        // never recorded in the `GcRoots` key. `options.gc` bypasses that pairing on purpose, and
+        // is only for tests, which supply their own throwaway directory.
+        let mut gc_enabled = options.gc.unwrap_or_else(gc_enabled_from_env);
         if gc_enabled
             && matches!(options.storage_mode, Some(StorageMode::ReadWrite))
             && options.eviction_mode == EvictionMode::Off
         {
             eprintln!(
-                "warning: TURBO_ENGINE_GC is set but eviction is disabled on a ReadWrite backend; \
-                 GC would leave collected tasks resident forever. Forcing GC off. Enable eviction \
+                "warning: GC is enabled but eviction is disabled on a ReadWrite backend; GC would \
+                 leave collected tasks resident forever. Forcing GC off. Enable eviction \
                  ('auto'/'full') to use GC in this mode."
             );
             gc_enabled = false;
@@ -289,6 +338,9 @@ impl TurboTasksBackend {
             is_idle: AtomicBool::new(false),
             task_statistics: TaskStatisticsApi::default(),
             backing_storage,
+            gc_root_ttl_override_ms: AtomicU64::new(u64::MAX),
+            first_gc_pass_of_session: AtomicBool::new(true),
+            gc_roots_writes: AtomicU64::new(0),
             #[cfg(feature = "verify_aggregation_graph")]
             root_tasks: Default::default(),
         }
@@ -374,8 +426,33 @@ impl TurboTasksBackend {
             .unwrap_or(0)
     }
 
-    /// Opens `task` with the must-exist [`ExecuteContext::task`] and drops the guard. Test-only
-    /// hook to exercise the non-fabricating existence guarantee: this panics if `task` exists in
+    /// Override the GC root TTL for this backend (milliseconds). `0` ages out any un-anchored root
+    /// on the next GC pass. Per-backend, so parallel tests don't race the global env.
+    /// Test-only.
+    #[doc(hidden)]
+    pub fn set_gc_root_ttl_for_testing(&self, ttl_ms: u64) {
+        self.gc_root_ttl_override_ms
+            .store(ttl_ms, Ordering::Relaxed);
+    }
+
+    /// Number of GC passes so far that produced a roots map to persist. A pass whose root set was
+    /// unchanged does not increment this — that is the skip. Test-only.
+    #[doc(hidden)]
+    pub fn gc_roots_writes_for_testing(&self) -> u64 {
+        self.gc_roots_writes.load(Ordering::Relaxed)
+    }
+
+    /// The GC roots set as currently persisted on disk (task id -> [`TtlCounter`]). Reads the
+    /// `GcRoots` infra key directly, so it reflects the last committed snapshot — not any in-flight
+    /// pass. Test-only hook for asserting that a root seeded for collection but *not* collected
+    /// stays tracked (see `gc_roots_refresh_and_age_out`'s monotonicity note).
+    #[doc(hidden)]
+    pub fn persisted_gc_roots_for_testing(&self) -> Vec<(TaskId, TtlCounter)> {
+        self.backing_storage.roots().unwrap_or_default()
+    }
+
+    /// Opens `task` with must-exist access and drops the guard. Test-only hook to exercise
+    /// the non-fabricating existence guarantee: this panics (debug builds) if `task` exists in
     /// neither memory nor persistent storage (rather than fabricating a blank).
     #[doc(hidden)]
     pub fn assert_task_exists_for_testing(
@@ -1053,18 +1130,29 @@ impl TurboTasksBackend {
 
         // Hand the GC pass's exclusion straight to the snapshot (`into_snapshot`) so the collected
         // tasks' tombstones (derived from the `deleted` flag) ride this same commit.
+        // The GC roots map (task -> [`TtlCounter`]), reconciled by the GC pass and persisted in
+        // this same commit. `None` when GC didn't run — or when the reconciled set matched what was
+        // loaded — so `save_snapshot` leaves the prior set untouched.
+        let mut gc_roots_to_persist: Option<Vec<(TaskId, TtlCounter)>> = None;
         let mut snapshot_phase = if self.gc_enabled {
             let gc_span = tracing::info_span!(
                 parent: parent_span.clone(),
                 "gc",
                 stats = tracing::field::Empty,
                 edges_deleted = tracing::field::Empty,
+                aged_out_roots = tracing::field::Empty,
             )
             .entered();
             let gc_phase = self.snapshot_coord.begin_gc();
-            let stats = self.gc_collect(turbo_tasks);
+            let (stats, roots) = self.gc_collect(turbo_tasks);
             gc_span.record("stats", display(stats));
-            // transition into snapshot modeatomically
+
+            // `None` when the root set is unchanged — the write is skipped entirely.
+            if roots.is_some() {
+                self.gc_roots_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            gc_roots_to_persist = roots;
+            // transition into snapshot mode atomically
             gc_phase.into_snapshot()
         } else {
             self.snapshot_coord.begin_snapshot()
@@ -1085,9 +1173,29 @@ impl TurboTasksBackend {
         drop(snapshot_phase);
 
         if !has_modifications {
-            // No tasks modified since the last snapshot — drop the guard (which
-            // calls end_snapshot) and skip the expensive O(N) scan.
+            // No tasks modified since the last snapshot — drop the guard (which calls
+            // end_snapshot) and skip the expensive O(N) scan.
             drop(snapshot_guard);
+            // ...but a GC pass still produced a roots map, and it must be written even though no
+            // task changed. Restoring a task does *not* dirty it, so a perfectly cached graph can
+            // be restored, observed live and anchored, and leave nothing modified — exactly the
+            // case where the pass's roots reconciliation matters. Dropping it here let a
+            // rarely-changing route (an API route restored but never modified) keep the
+            // `FirstStale` it picked up in some earlier session and eventually age out of the roots
+            // map, even though every session since had seen it alive and promoted it back to
+            // `MostRecent`.
+            //
+            // `save_snapshot` handles an empty task list as a no-op scan, so this writes just the
+            // small `GcRoots` infra key — the O(N) work is still skipped.
+            if let Some(roots) = gc_roots_to_persist {
+                let _span =
+                    tracing::info_span!("persist gc roots only", roots = roots.len()).entered();
+                self.backing_storage.save_snapshot(
+                    suspended_operations,
+                    Some(roots),
+                    Vec::<Vec<SnapshotItem>>::new(),
+                )?;
+            }
             return Ok((start, false));
         }
 
@@ -1365,9 +1473,13 @@ impl TurboTasksBackend {
         let snapshot_duration = start.elapsed();
         let task_count = task_snapshots.len();
 
-        if task_snapshots.is_empty() {
+        if task_snapshots.is_empty() && gc_roots_to_persist.is_none() {
             // This should be impossible — if we got here, modified_count was nonzero, and every
-            // modification that increments the count also failed during encoding.
+            // modification that increments the count also failed during encoding. (With a roots map
+            // to persist we fall through instead: `save_snapshot` treats an empty task list as a
+            // no-op scan, so the `GcRoots` key is still written. See the `!has_modifications` path
+            // above for why dropping a refresh is a correctness problem, not just a missed
+            // optimization.)
             std::hint::cold_path();
             return Ok((snapshot_time, false));
         }
@@ -1383,9 +1495,11 @@ impl TurboTasksBackend {
         // Tasks were already consumed by take_snapshot, so a future snapshot
         // would not re-persist them — returning an error signals to the caller
         // that further persist attempts would corrupt the task graph in storage.
-        let snapshot_meta = self
-            .backing_storage
-            .save_snapshot(suspended_operations, task_snapshots)?;
+        let snapshot_meta = self.backing_storage.save_snapshot(
+            suspended_operations,
+            gc_roots_to_persist,
+            task_snapshots,
+        )?;
         span.record("snapshot_meta", display(snapshot_meta));
 
         #[cfg(feature = "print_cache_item_size")]
@@ -3342,6 +3456,14 @@ impl TurboTasksBackend {
     }
 
     fn dispose_root_task(&self, task_id: TaskId, turbo_tasks: &TurboTasks<TurboTasksBackend>) {
+        // Once stopping, the task map is being torn down in `stop()` (which runs after `stopping()`
+        // sets this flag) — disposing is both irrelevant and unsafe (it would `ctx.task` a dropped
+        // map). `RootTask::Drop` calls this as a backstop and may fire during Node worker teardown,
+        // after shutdown; make that a no-op, mirroring `gc_pin`/`gc_unpin`.
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+
         #[cfg(feature = "verify_aggregation_graph")]
         self.root_tasks.lock().remove(&task_id);
 
@@ -3355,10 +3477,41 @@ impl TurboTasksBackend {
                 activeness_state.unset_root_type();
                 activeness_state.set_active_until_clean();
             };
-        } else if let Some(activeness_state) = task.take_activeness() {
-            // Technically nobody should be listening to this event, but just in case
-            // we notify it anyway
-            activeness_state.all_clean_event.notify(usize::MAX);
+            // The root is still going to execute to completion; `task_execution_completed` runs its
+            // own edge cleanup, and `unset_root_type` above means it won't re-root afterwards.
+            // Don't tear down its edges here — they may still be in use by the
+            // in-flight execution.
+        } else {
+            if let Some(activeness_state) = task.take_activeness() {
+                // Technically nobody should be listening to this event, but just in case
+                // we notify it anyway
+                activeness_state.all_clean_event.notify(usize::MAX);
+            }
+
+            // The root task is clean and done — nothing else will re-execute it. Tear down its
+            // outgoing edges so the subgraph it anchored can be collected. A transient root's child
+            // edges bump each persistent child's session-only `transient_ref_count`; without
+            // shedding them (and the aggregation follower/upper edges — a root task is
+            // an aggregating node with `aggregation_number == u32::MAX`, so its
+            // children are its followers), the whole subscription subgraph would stay
+            // anchored and uncollectible for the rest of the session. We hand the edges
+            // to the same `CleanupOldEdges` operation a re-executing task and GC
+            // use: for a transient parent it issues `AdjustTransientRefCount { delta: -1 }` per
+            // persistent child and rebalances the aggregation graph. The transient root node itself
+            // is left resident (transient tasks have no removal path and are never
+            // persisted); only its edges are shed — a single empty node per disposed
+            // subscription, re-created each session.
+            let old_edges = capture_all_outgoing_edges(&task);
+            drop(task);
+
+            if !old_edges.is_empty() {
+                CleanupOldEdgesOperation::run(
+                    task_id,
+                    old_edges,
+                    AggregationUpdateQueue::new(),
+                    &mut ctx,
+                );
+            }
         }
     }
 

@@ -1469,7 +1469,9 @@ impl AggregationUpdateQueue {
                             );
                             if task.is_gc_collectible() {
                                 ctx.note_gc_collectible(task.id());
-                            }
+                            } else if task.is_gc_root() {
+                                ctx.note_gc_root(task.id());
+                            };
                         }
                     });
                 }

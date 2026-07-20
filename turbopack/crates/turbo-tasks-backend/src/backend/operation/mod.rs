@@ -136,6 +136,11 @@ pub trait ExecuteContext<'e>: Sized {
     /// Use to record tasks that become collectible during execution of this context.
     /// Only a GC context accumulates these; a normal operation context discards them.
     fn note_gc_collectible(&mut self, task_id: TaskId);
+    /// Use to record tasks that became durable GC roots during execution of this context: they lost
+    /// their last persistent parent but are still anchored from outside the tracked graph (a pin /
+    /// transient ref) or still hold aggregation edges. Only a GC context acts on these; a normal
+    /// operation context discards them.
+    fn note_gc_root(&mut self, task_id: TaskId);
     fn should_track_dependencies(&self) -> bool;
     fn should_track_activeness(&self) -> bool;
     fn turbo_tasks(&self) -> Arc<dyn TurboTasksCallApi>;
@@ -214,6 +219,9 @@ pub struct ExecuteContextImpl<'e> {
     task_lock_counter: TaskLockCounter,
     /// `None` for a normal context, which makes the recording hook a no-op.
     gc_collectible: Option<&'e dyn Fn(TaskId)>,
+    /// GC-only: ids that became durable GC roots during this context's operations. `None` for
+    /// normal contexts, which makes the recording hook a no-op.
+    gc_root: Option<&'e dyn Fn(TaskId)>,
 }
 
 impl<'e> ExecuteContextImpl<'e> {
@@ -227,6 +235,7 @@ impl<'e> ExecuteContextImpl<'e> {
             _operation_guard: Some(backend.start_operation()),
             task_lock_counter: TaskLockCounter::new(),
             gc_collectible: None,
+            gc_root: None,
         }
     }
 
@@ -239,6 +248,7 @@ impl<'e> ExecuteContextImpl<'e> {
         backend: &'e TurboTasksBackend,
         turbo_tasks: &'e TurboTasks<TurboTasksBackend>,
         gc_collectible: &'e dyn Fn(TaskId),
+        gc_root: &'e dyn Fn(TaskId),
     ) -> Self {
         assert!(
             backend.snapshot_coord.gc_in_progress(),
@@ -250,6 +260,7 @@ impl<'e> ExecuteContextImpl<'e> {
             _operation_guard: None,
             task_lock_counter: TaskLockCounter::new(),
             gc_collectible: Some(gc_collectible),
+            gc_root: Some(gc_root),
         }
     }
 
@@ -1163,6 +1174,12 @@ impl<'e> ExecuteContext<'e> for ExecuteContextImpl<'e> {
         }
     }
 
+    fn note_gc_root(&mut self, task_id: TaskId) {
+        if let Some(record_root) = self.gc_root {
+            record_root(task_id);
+        }
+    }
+
     fn should_track_dependencies(&self) -> bool {
         self.backend.should_track_dependencies()
     }
@@ -1223,6 +1240,7 @@ impl<'e> ChildExecuteContext<'e> for ChildExecuteContextImpl<'e> {
             _operation_guard: None,
             task_lock_counter: TaskLockCounter::new(),
             gc_collectible: None,
+            gc_root: None,
         }
     }
 }
@@ -1366,6 +1384,15 @@ pub trait TaskGuard: Debug + TaskStorageAccessors {
         !self.id().is_transient() && {
             self.check_access(SpecificTaskDataCategory::Meta);
             self.typed().gc_maybe_collectible()
+        }
+    }
+
+    fn is_gc_root(&self) -> bool {
+        // Transient-ness is a property of the id, not the storage; transient tasks are never
+        // collected.
+        !self.id().is_transient() && {
+            self.check_access(SpecificTaskDataCategory::Meta);
+            self.typed().gc_is_root()
         }
     }
 

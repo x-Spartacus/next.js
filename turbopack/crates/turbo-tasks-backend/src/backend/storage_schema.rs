@@ -866,13 +866,39 @@ impl TaskStorage {
             // don't re-select it, or a second pass would collect it again while it is still
             // resident.
             && !self.flags.deleted()
+            // Refcounts must be 0. A parent-less task with no external anchor is ordinary garbage;
+            // one that IS anchored (`transient_ref_count > 0`) fails the next clause and is instead
+            // recorded as a durable root (see `gc_is_root`). GC roots are no longer a persisted
+            // flag — reachability is entirely reference-counted.
             && self.gc_parent_count() == 0
             && self.gc_transient_ref_count() == 0
+            // Must not be in progress or being connected
             && self.get_activeness().is_none()
             && self.get_in_progress().is_none()
             // It is rare for upper/followers to be present when the ref counts are 0 but it can happen transiently during a concurrent GC pass as uppers are moved around during the cascade.
             && self.upper().is_empty()
             && self.followers().is_none_or(|f| f.is_empty())
+    }
+
+    /// Whether the garbage collector has soft-deleted this task (see the `deleted` flag). Used
+    /// after a GC pass drains to tell which of the pass's GC roots were collected, without the
+    /// collect path having to record every id it deletes.
+    pub fn is_gc_deleted(&self) -> bool {
+        self.flags.deleted()
+    }
+
+    /// Whether this task is a durable GC **root**: parent-less, but anchored by a live external
+    /// reference (`transient_ref_count > 0`) rather than by the tracked graph.
+    ///
+    /// The `is_restored(Meta)` gate is load-bearing for the same reason as in
+    /// `gc_maybe_collectible` (an evicted-Meta task reads `parent_count` as 0 and would look
+    /// like a spurious root). Callers must also confirm `!task_id.is_transient()` (a
+    /// `TaskStorage` has no id).
+    pub fn gc_is_root(&self) -> bool {
+        self.flags.is_restored(TaskDataCategory::Meta)
+            && !self.flags.deleted()
+            && self.gc_parent_count() == 0
+            && self.gc_transient_ref_count() > 0
     }
 }
 
@@ -1119,12 +1145,13 @@ mod tests {
         storage.flags.set_current_session_clean(true);
         assert!(storage.flags.current_session_clean());
 
-        // Test persisted_bits only includes non-transient flags
-        // optimization_pending=bit 0 (meta, persisted)
-        // invalidator=bit 1, immutable=bit 2 (data, persisted)
-        // current_session_clean=bit 3 (transient)
+        // Test persisted_bits only includes non-transient flags.
+        // Persisted flags are laid out meta-first then data (each in declaration order):
+        //   optimization_pending=bit 0 (meta, persisted)
+        //   invalidator=bit 1, immutable=bit 2 (data, persisted)
+        //   current_session_clean and later (transient)
         let persisted = storage.flags.persisted_bits();
-        assert_eq!(persisted, 0b110); // invalidator + immutable
+        assert_eq!(persisted, 0b110); // invalidator (bit 1) + immutable (bit 2)
 
         // Test TaskFlags constants
         assert_eq!(TaskFlags::PERSISTED_MASK, 0b111); // 3 persisted flags
@@ -1132,7 +1159,7 @@ mod tests {
         // Test set_persisted_bits preserves transient flags
         let mut storage2 = TaskStorage::new();
         storage2.flags.set_current_session_clean(true); // Set transient flag
-        storage2.flags.set_persisted_bits(0b100); // Set immutable only
+        storage2.flags.set_persisted_bits(0b100); // Set immutable only (bit 2)
         assert!(storage2.flags.immutable());
         assert!(!storage2.flags.invalidator());
         assert!(!storage2.flags.optimization_pending());
@@ -1176,7 +1203,7 @@ mod tests {
         assert!(storage.flags.prefetched());
 
         // Verify these are all transient (not in persisted_bits)
-        // Only invalidator, immutable should be persisted
+        // Only optimization_pending (meta) and invalidator/immutable (data) are persisted.
         let persisted = storage.flags.persisted_bits();
         assert_eq!(persisted, 0b00); // No persisted flags set
 

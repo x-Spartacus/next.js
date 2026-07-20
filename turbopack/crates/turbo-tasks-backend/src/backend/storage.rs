@@ -565,16 +565,45 @@ impl Storage {
         self.map.shards().len()
     }
 
-    /// Scans a **single** shard by index, invoking `on_candidate` for each resident, non-transient
-    /// task whose storage passes the cheap [`TaskStorage::gc_maybe_collectible`] pre-filter.
-    pub fn gc_scan_shard(&self, index: usize, mut on_candidate: impl FnMut(TaskId)) {
+    /// Scans a **single** shard of the resident map by index, classifying its non-transient tasks:
+    ///
+    /// - **candidates** — tasks passing the cheap [`TaskStorage::gc_maybe_collectible`] pre-filter
+    ///   (no parent, no transient ref, quiescent) — are passed to `on_candidate`. GC enqueues each
+    ///   as a collect job and re-validates it authoritatively under a guard.
+    /// - **roots** — durable roots ([`TaskStorage::gc_is_root`]): `parent_count == 0` **and**
+    ///   anchored from outside the graph (`transient_ref_count > 0`), such as the pinned
+    ///   `ProjectContainer` op or a live endpoint — are passed to `on_root`. GC uses them to
+    ///   maintain the persisted roots map (mark still-anchored roots live / age out orphans).
+    ///
+    /// The two sets are **disjoint**: a `parent_count == 0` task either has an anchor (a root) or
+    /// does not (a collectible candidate — ordinary garbage). GC never treats one as both.
+    ///
+    /// Both callbacks run while this shard's read lock is held, so they must be cheap and must not
+    /// re-enter the map. GC's push each id onto per-worker state (a job queue and a thread-local
+    /// accumulator respectively), so neither takes a lock of its own.
+    ///
+    /// Sees only resident tasks; disk-only roots ride the carried-forward roots map instead (which
+    /// is where a root whose anchor later drops is aged out).
+    pub fn gc_scan_shard(
+        &self,
+        index: usize,
+        mut on_candidate: impl FnMut(TaskId),
+        mut on_root: impl FnMut(TaskId),
+    ) {
         let shard = self.map.shards()[index].read();
         // SAFETY: we hold the shard read lock for the duration of iteration.
         for bucket in unsafe { shard.iter() } {
             // SAFETY: the read lock guard outlives the bucket reference.
             let (task_id, shared_value) = unsafe { bucket.as_ref() };
-            if !task_id.is_transient() && shared_value.get().gc_maybe_collectible() {
+            if task_id.is_transient() {
+                continue;
+            }
+            let storage = shared_value.get();
+            if storage.gc_maybe_collectible() {
                 on_candidate(*task_id);
+            }
+            if storage.gc_is_root() {
+                on_root(*task_id);
             }
         }
     }

@@ -6,97 +6,345 @@
 //!
 //! A collected task also has its cell data released immediately to deliver immediate memory wins.
 //!
-//! The pass runs under the coordinator's GC phase (see
-//! [`SnapshotCoordinator::begin_gc`](crate::backend::snapshot_coordinator)), which excludes normal
-//! operations. That exclusion is what lets a pass edit the graph without racing a mutation that
-//! could resurrect a task mid-collect, and hand its decisions straight to persistence.
+//!  The pass runs under the
+//! coordinator's GC phase (see
+//! [`SnapshotCoordinator::begin_gc`](crate::backend::snapshot_coordinator)) — which excludes normal
+//! operations — and is driven as a fully parallel, unbounded job pool
+//! (see [`TurboTasksBackend::gc_collect`]).
 //!
-//! TODO: find a way to collect GC roots that go away between sessions.  Right now they are
-//! persisted forever and if a later session doesn't read them it is never deleted.
+//! Running under the lock ensures we can make edits that don't race with mutations and efficiently
+//! hand-off to persistence to finalize the decisions.  Racing with mutations means tasks could
+//! always get resurrected in the middle and in the future our choices about the set of persisted GC
+//! roots will be unstable.
+//!
+//! The GC-specific logic — job types, the pool driver, per-job teardown, and the pin/unpin
+//! bookkeeping — as an `impl TurboTasksBackend`. Its entry points are called from `mod.rs`.
 
-use std::{fmt::Display, ops::ControlFlow, sync::atomic::Ordering};
-
-use turbo_tasks::{TaskId, TurboTasks, scope_unbounded::scope_unbounded_with};
-
-use crate::backend::{
-    TurboTasksBackend,
-    operation::{
-        AggregationUpdateQueue, CleanupOldEdgesOperation, ExecuteContext, ExecuteContextImpl,
-        TaskGuard, capture_all_outgoing_edges,
-    },
-    storage::{SpecificTaskDataCategory, TaskDataCategory},
-    storage_schema::TaskStorageAccessors,
+use std::{
+    cell::RefCell,
+    fmt::Display,
+    ops::ControlFlow,
+    sync::atomic::Ordering,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// One unit of GC work.
+use bincode::{Decode, Encode};
+use rustc_hash::{FxHashMap, FxHashSet};
+use turbo_tasks::{TaskId, TurboTasks, scope_unbounded::scope_unbounded_with};
+
+use crate::{
+    backend::{
+        GC_ROOT_TTL, TurboTasksBackend,
+        operation::{
+            AggregationUpdateQueue, CleanupOldEdgesOperation, ExecuteContext, ExecuteContextImpl,
+            TaskGuard, capture_all_outgoing_edges,
+        },
+        storage::{SpecificTaskDataCategory, TaskDataCategory},
+        storage_schema::TaskStorageAccessors,
+    },
+    backing_storage::SnapshotItem,
+};
+
+/// How long a GC root has gone without being observed live, as stored in the persisted roots map.
+///
+/// This replaces a bare "last anchored at" timestamp that every pass had to *rewrite* to assert
+/// liveness. Rewriting was both fragile and wasteful:
+/// - Restoring a task from disk does not dirty it, so a fully cached session could observe a root
+///   live and still persist nothing — the refresh was silently dropped and the root eventually aged
+///   out despite being alive in every session.
+/// - A fresh timestamp per pass meant the encoded map differed every time, so the write could never
+///   be skipped even in perfect steady state.
+///
+/// [`TtlCounter::MostRecent`] is a *stable* value: a root that stays live re-encodes identically
+/// across passes and sessions, so there is nothing to rewrite and the TTL clock simply never
+/// starts. The clock starts only when a root stops being live, which is what the TTL is meant to
+/// measure.
+#[derive(Encode, Decode, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TtlCounter {
+    /// Observed live (a durable, anchored root) in the most recent session. Never ages out.
+    MostRecent,
+    /// The root was not live as of the first GC pass of some session; the value is that pass's
+    /// wall-clock millis since the Unix epoch. The TTL runs from here. Re-observing the root
+    /// promotes it back to [`Self::MostRecent`].
+    ///
+    /// If it later proves useful to distinguish "live one session ago" from "live many sessions
+    /// ago", `MostRecent` can gain a small generation counter without changing these transitions.
+    FirstStale(u64),
+}
+
+/// One unit of GC work. Parallelism is *across* jobs (the unbounded pool in
+/// [`TurboTasksBackend::gc_collect`] runs many on different workers); each job is internally
+/// sequential. Both variants produce more work, which flows straight back into the same pool.
 enum GcJob {
     /// Scan one shard of the resident map (by index) and enqueue its candidates as
     /// [`GcJob::Collect`].
+    ///
+    /// Seeding the pool with these rather than scanning the whole map up front keeps the scan off
+    /// the critical path: the first shard's candidates begin tearing down while the last shard is
+    /// still being read.
     ScanShard(usize),
-    /// Collect a single task
+    /// Tear down a single task: scrub its edges, drop its children's `parent_count`, and mark it
+    /// soft-deleted. Can discover more work — a child the cleanup drives to `parent_count == 0`
+    /// that is itself collectible.
     Collect(TaskId),
 }
 
-/// Observability counters for one [`TurboTasksBackend::gc_collect`] pass.
+/// Per-drainer accumulator for one [`TurboTasksBackend::gc_collect`] pass: observability counters
+/// plus the root ids the pass discovers.
+///
+/// Everything here is accumulated **per drainer** and folded at the join (see [`GcStats::merge`])
+/// rather than through shared atomics or mutexes. At one update per collected task across every
+/// worker, shared counters were several percent of collect time in profiles, and the
+/// discovered-root vectors have the same shape — so they ride along in the same thread-local
+/// accumulator instead of behind their own locks.
+///
+/// `gc_roots`/`aged_out_roots` are the exceptions: they are assigned once after the pool drains and
+/// `merge` deliberately leaves them alone.
 #[derive(Default)]
 pub(crate) struct GcStats {
+    /// Size of the reconciled GC roots map at the end of the pass. Unlike the counters below this
+    /// is not accumulated per drainer — it is assigned once from the final map, after the
+    /// scan-discovered and cascade-discovered roots are folded in and the collected ones removed.
+    pub gc_roots: usize,
     /// Tasks collected (marked soft-deleted).
     pub collected: usize,
     /// Edges torn down across all collected tasks (children + forward-dependency reverse edges).
     pub edges_deleted: usize,
+    /// Cross-session roots that aged out past the TTL and seeded collection this pass (a subset of
+    /// the seeds — the resident scan supplies the rest). Recorded on the `gc` span so the e2e
+    /// dogfood can confirm a deleted route's subtree is reclaimed on a *later* session rather than
+    /// in-session.
+    ///
+    /// Like `gc_roots`, assigned once after the pool drains (from the seed set) rather than
+    /// accumulated per drainer, so [`GcStats::merge`] leaves it alone.
+    pub aged_out_roots: usize,
+    /// Durable roots reported by this drainer's [`GcJob::ScanShard`] jobs, folded into the roots
+    /// map after the pool drains.
+    scanned_roots: Vec<TaskId>,
+    /// Newly-orphaned tasks discovered as the cascade decrements children to `parent_count == 0`
+    /// but that are NOT collected this pass (e.g. still anchored by a pin) — they are new durable
+    /// roots and must enter the map with a fresh timestamp, or they'd never be tracked/aged.
+    discovered_roots: Vec<TaskId>,
 }
 
 impl Display for GcStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "collected: {collected}, edges_deleted: {edges_deleted}",
+            "gc_roots = {gc_roots}, collected: {collected}, edges_deleted: {edges_deleted}, \
+             aged_out_roots = {aged_out_roots}",
+            gc_roots = self.gc_roots,
             collected = self.collected,
-            edges_deleted = self.edges_deleted
+            edges_deleted = self.edges_deleted,
+            aged_out_roots = self.aged_out_roots
         )
     }
 }
 
 impl GcStats {
-    fn merge(mut self, other: Self) -> Self {
+    /// Combines two drainers' accumulators. Addition and concatenation, so associative and (up to
+    /// the order of the root vectors, which are only ever folded into a map) commutative as
+    /// [`scope_unbounded_with`] requires.
+    ///
+    /// Appends into whichever side is already longer so the fold does not repeatedly copy a large
+    /// accumulator into a small one.
+    fn merge(mut self, mut other: Self) -> Self {
         self.collected += other.collected;
         self.edges_deleted += other.edges_deleted;
+        self.gc_roots += other.gc_roots;
+        if self.scanned_roots.len() < other.scanned_roots.len() {
+            std::mem::swap(&mut self.scanned_roots, &mut other.scanned_roots);
+        }
+        self.scanned_roots.append(&mut other.scanned_roots);
+        if self.discovered_roots.len() < other.discovered_roots.len() {
+            std::mem::swap(&mut self.discovered_roots, &mut other.discovered_roots);
+        }
+        self.discovered_roots.append(&mut other.discovered_roots);
         self
     }
 }
 
 impl TurboTasksBackend {
     /// An execute context for the garbage collector that does not take an operation guard. Only
-    /// valid during GC.
+    /// valid while the caller holds the coordinator's GC phase (which provides exclusion); see
+    /// [`ExecuteContextImpl::new_for_gc`].
     fn execute_context_gc<'a>(
         &'a self,
         turbo_tasks: &'a TurboTasks<TurboTasksBackend>,
         gc_collectible: &'a dyn Fn(TaskId),
+        gc_root: &'a dyn Fn(TaskId),
     ) -> impl ExecuteContext<'a> {
-        ExecuteContextImpl::new_for_gc(self, turbo_tasks, gc_collectible)
+        ExecuteContextImpl::new_for_gc(self, turbo_tasks, gc_collectible, gc_root)
     }
 
-    /// Collect all garbage from the task-cache
+    /// Runs a garbage-collection pass under the coordinator's GC phase. Scans the resident map for
+    /// collectible tasks (no persistent parent, quiescent, no aggregation edges), re-validates each
+    /// under the exclusion, and tears down the ones that are still collectible: scrubbing their
+    /// reverse-dependency edges, decrementing their children's `parent_count` (cascading to any
+    /// child that reaches 0), marking them deleted, and buffering an on-disk tombstone for the next
+    /// persistence commit.
     ///
-    /// Returns [`GcStats`] for the pass.
-    pub(crate) fn gc_collect(&self, turbo_tasks: &TurboTasks<TurboTasksBackend>) -> GcStats {
-        // TODO(perf): recycle the task ids of collected tasks.
+    /// The pass is fully parallel and unbounded via [`scope_unbounded_with`]: work is a pool of
+    /// [`GcJob`]s — scan a shard, or collect a task — and both kinds spawn more, so there are no
+    /// synchronization barriers anywhere in the pass.
+    ///
+    /// Why this is safe to run concurrently under the GC phase (which excludes normal operations
+    /// but not the GC jobs from each other):
+    /// - Each job builds its own [`ExecuteContext`] (`execute_context_gc`); the concurrent-lock
+    ///   detector is per-context, so jobs on different threads holding different task guards do not
+    ///   false-positive.
+    /// - The storage map is a sharded dashmap: different tasks hit different shards; same-task
+    ///   access is serialized by the shard lock. A `ScanShard` holds only a **read** lock on its
+    ///   own shard, and a collect elsewhere in the map does not contend with it; a collect landing
+    ///   on the shard being scanned simply waits for that shard's (short) read lock.
+    /// - Interleaving the scan with the cascade cannot miss or double-collect. Nothing is missed:
+    ///   every collectible task is reached either by the scan of the shard it lives in or by the
+    ///   cascade that orphans it. Nothing is collected twice: a queued candidate can be collected
+    ///   by a sibling job before its own `Collect` runs, so `Collect` re-validates
+    ///   `is_gc_collectible` under its write guard and skips if the task is already `deleted` (or
+    ///   has since regained an anchor).
+    /// - The cascade decrement (`update_and_get_parent_count(-1)`) is a read-modify-write under the
+    ///   child's entry write lock, so if two collected parents decrement the same child
+    ///   concurrently, exactly one observes the count hit 0 and spawns its collect — no
+    ///   double-collect, no lost decrement.
+    /// - A collectible task has `parent_count == 0`, so no *surviving* task lists it as a child: a
+    ///   task becomes a collect target only after its last persistent parent was itself collected
+    ///   (which removed the edge). So a `Collect` never races a decrement of the same task and
+    ///   never `ctx.task`-resurrects a task another job just removed.
+    ///
+    /// Returns [`GcStats`] for the pass plus the reconciled GC roots map (task -> [`TtlCounter`])
+    /// to persist in the same snapshot commit, or `None` when the set is unchanged and the write
+    /// can be skipped. The on-disk tombstones are not produced here — collected tasks are left
+    /// resident with their `deleted` flag set, and the next snapshot derives the tombstones
+    /// from that flag (see `snapshot_and_persist`).
+    ///
+    /// The roots map is loaded from disk at the start of the pass and lives only for its duration —
+    /// it's per-pass state, not backend state, so nothing is held resident between passes (and a
+    /// backend that never GCs never reads it).
+    pub(crate) fn gc_collect(
+        &self,
+        turbo_tasks: &TurboTasks<TurboTasksBackend>,
+    ) -> (GcStats, Option<Vec<(TaskId, TtlCounter)>>) {
+        // A single wall-clock reading for the whole pass: every root touched here (scan-time
+        // resident roots, refreshed roots, and cascade-discovered roots) is stamped with the *same*
+        // `now`, so within one pass all timestamps are consistent (and it's one syscall, not
+        // three).
+        let now = Self::now_ms();
 
-        scope_unbounded_with(
-            (0..self.storage.shard_count()).map(GcJob::ScanShard),
+        // Load the previous session's roots map (task id -> `TtlCounter`; empty on a fresh or
+        // non-persistent database). Maintained locally through this pass and returned for
+        // persistence.
+        let mut roots = self
+            .backing_storage
+            .roots()
+            .unwrap_or_else(|err| {
+                // A corrupt/unreadable roots key shouldn't abort GC — treat it as empty and let the
+                // scan below re-discover the resident roots. Cross-session orphans of a genuinely
+                // unreadable set are collected once their (re-discovered) roots age out.
+                tracing::warn!("failed to read GC roots, treating as empty: {err:?}");
+                Vec::new()
+            })
+            .into_iter()
+            .collect::<FxHashMap<TaskId, TtlCounter>>();
+        // Snapshot of what is on disk, so the pass can skip rewriting an unchanged set. Cheap
+        // because `TtlCounter::MostRecent` is stable: a steady-state session produces an identical
+        // map, unlike the old "stamp `now` on every live root" scheme, which differed every pass.
+        //
+        // Safe under the degraded read above: an unreadable key leaves this empty, so anything the
+        // pass rediscovers compares as *changed* and gets written, repairing the key rather than
+        // skipping past it.
+        let roots_before = roots.clone();
+
+        // Seed the pool with the resident-map scan, split one job per shard. Each shard job applies
+        // the cheap `gc_maybe_collectible` pre-filter under a shard read lock and feeds its hits
+        // back as `Collect` jobs. The scan only sees resident tasks; disk-only garbage is collected
+        // after it is next restored.
+        //
+        // TODO(perf): recycle the task ids of collected tasks. `persisted_task_id_factory`
+        // (`IdFactoryWithReuse`) can hand out freed ids, and the persisted `next_free_task_id`
+        // high-water mark only grows today, so the id space grows unboundedly across churn even
+        // though the task set stays flat. Reuse must happen only AFTER the `save_snapshot` that
+        // tombstoned the id has committed (a crash before commit leaves the task on disk — reusing
+        // its id would alias it), and must be guarded against resurrection: between removal and
+        // commit a `get_or_create_task` for the same type could re-mint the id, and the id must not
+        // be handed out while any live `OperationVc`/`DetachedVc` still references it. Feed the
+        // recycled ids into `persisted_task_id_factory` so the high-water mark can stop growing.
+
+        // Reconcile the carried-forward roots map and decide which roots have aged out (un-anchored
+        // past the TTL) and should be collected. This runs *before* the pool, but it does not need
+        // the shard scan's `resident_roots`: the retain classifies each carried-forward entry with
+        // the same `gc_is_root` predicate the scan uses, so a resident still-root is refreshed here
+        // regardless. Roots the scan newly discovers are folded into the map after the pool drains,
+        // which is what keeps the scan off the critical path.
+        // Only the first pass of a session may demote a live root to `FirstStale`; see that
+        // function's doc. `swap` so exactly one pass observes `true`, whichever runs first.
+        let first_pass_of_session = self.first_gc_pass_of_session.swap(false, Ordering::Relaxed);
+        let aged_out = self.gc_roots_refresh_and_age_out(&mut roots, now, first_pass_of_session);
+
+        // Aged-out roots are candidates for collection, but — unlike the pre-filtered resident
+        // candidates the scan produces — they are not guaranteed collectible: one may have been
+        // re-anchored, may still hold aggregation edges, or (once restored) may prove to have a
+        // live child. Re-validate each under a guard (restoring a non-resident root's Meta)
+        // and only seed the genuinely collectible ones; a non-collectible aged-out root is
+        // simply left un-collected this pass. Its entry **stays in the roots map** (the
+        // refresh above keeps every entry, and only an actual collect removes one below),
+        // so it is re-seeded next pass rather than being silently forgotten.
+        //
+        // The set also drives observability: the collect-site trace below tags seeds that came from
+        // an aged-out cross-session root (as opposed to the resident scan), so the e2e dogfood can
+        // confirm a deleted route's subtree is reclaimed on a *later* session rather than
+        // in-session.
+        let mut aged_out_seeds = FxHashSet::default();
+        {
+            // Read-only revalidation: `is_gc_collectible` mutates nothing, so neither hook can
+            // fire here. Collection of the surviving seeds happens in the pool below.
+            let noop = |_task_id| {};
+            let mut ctx = self.execute_context_gc(turbo_tasks, &noop, &noop);
+            // Bulk-fetch the aged-out roots' Meta in one batched restore rather than a `task` call
+            // (and per-task disk restore) each. `is_gc_collectible` only reads Meta fields.
+            ctx.for_each_task_meta(aged_out, "gc aged-out root revalidation", |task, _ctx| {
+                if task.is_gc_collectible() {
+                    aged_out_seeds.insert(task.id());
+                }
+            });
+        }
+
+        // Each job builds its own GC `ExecuteContext`; see the doc above for the concurrency
+        // argument. Counts *and* the discovered-root id lists accumulate into a per-drainer
+        // `GcStats` and are folded at the join, so the hot path touches no shared state at all. The
+        // aged-out seeds ride in as `Collect` jobs alongside the per-shard scans.
+
+        let mut stats: GcStats = scope_unbounded_with(
+            // Start by scanning all shards and collecting the aged out roots from prior sessions
+            (0..self.storage.shard_count())
+                .map(GcJob::ScanShard)
+                .chain(aged_out_seeds.iter().copied().map(GcJob::Collect)),
             GcStats::default,
             |spawner, job, stats| {
                 let collector = |task_id| spawner.spawn(GcJob::Collect(task_id));
+                // Parent-less but still anchored (a pin / transient parent) or still holding
+                // aggregation edges — it just became a durable root, so it enters the roots map
+                // with a fresh timestamp and starts aging instead of being collected. (The shard
+                // scan may not have caught this newly-orphaned child: its shard may already have
+                // been scanned before this cascade ran.) Buffered per job and folded into `stats`
+                // below rather than pushed straight to it: the hook is a `Fn` shared with the
+                // context while `stats` is borrowed by this closure.
+                let job_roots = RefCell::new(Vec::<TaskId>::new());
+                let record_root = |task_id| job_roots.borrow_mut().push(task_id);
                 let task_id = match job {
                     GcJob::ScanShard(index) => {
-                        self.storage.gc_scan_shard(index, collector);
+                        self.storage.gc_scan_shard(index, collector, |root_id| {
+                            stats.scanned_roots.push(root_id)
+                        });
                         return ControlFlow::Continue(());
                     }
                     GcJob::Collect(task_id) => task_id,
                 };
-                let mut ctx = self.execute_context_gc(turbo_tasks, &collector);
+                let mut ctx = self.execute_context_gc(turbo_tasks, &collector, &record_root);
                 // `All` restores Data so the edge capture below can read the Data-category dep
-                // sets.
+                // sets. The target is resident either way: a scan candidate was
+                // read out of the resident map, and a cascade child was just
+                // decremented through its resident entry.
                 let mut task = ctx.task(task_id, TaskDataCategory::All);
                 // Recheck under the guard: a racing teardown can add uppers/followers that
                 // temporarily remove collectibility. Such a task is re-enqueued by a later pass.
@@ -111,16 +359,37 @@ impl TurboTasksBackend {
                 // Drop the whole cell payload. This recovers most of the RAM while persistence
                 // writes the tombstone.
                 let _ = task.take_cell_data();
+                // Soft-delete rather than remove: a later `ctx.task` on a removed task would
+                // resurrect it from disk as a zombie, so it stays resident until a later step
+                // hard-deletes it.
                 task.set_deleted(true);
                 if task.new_task() {
+                    // Never persisted: there is nothing on disk to tombstone, so drop it out of the
+                    // next snapshot's scan entirely (clearing its modified bits + shard count).
+                    // Eviction still removes the resident, soft-`deleted` task.
                     task.discard_modifications_for_gc_new_task();
                 } else {
-                    // Persisted ensure it is marked modified so the next snapshot tombstones it.
-                    // It is almost certainly already marked modified, so this is mostly a no-op.
+                    // Persisted: force the task into the next snapshot's scan so `process`
+                    // tombstones its on-disk copy. `deleted` is transient, so setting it tracks
+                    // nothing — explicitly track a meta modification. This matters even in the
+                    // collectible states that otherwise leave meta clean (e.g. a pinned parentless
+                    // task then unpinned, or one restored parentless from a prior session).
                     let _ = task.track_modification(SpecificTaskDataCategory::Meta, "gc_deleted");
                 }
                 drop(task); // drop the lock so CleanupOldEdgesOperation can run
                 stats.collected += 1;
+                // A span (not a free-standing event) so the collect shows up as a node in the trace
+                // tree under the `gc` span — the trace server / `next internal trace` MCP surface
+                // spans, and free events attached to no span are not queryable there.
+                // `cross_session_root` tags collects seeded from an aged-out root (the
+                // deleted-route path) vs the resident scan.
+                let _collect_span = tracing::info_span!(
+                    "gc collect task",
+                    task = %task_id,
+                    cross_session_root = aged_out_seeds.contains(&task_id),
+                )
+                .entered();
+
                 stats.edges_deleted += old_edges.len();
                 CleanupOldEdgesOperation::run(
                     task_id,
@@ -128,10 +397,227 @@ impl TurboTasksBackend {
                     AggregationUpdateQueue::new(),
                     &mut ctx,
                 );
+
+                // `CleanupOldEdges` classified every task this cleanup drove past a GC-predicate
+                // clause — one that lost its last persistent parent, or its last aggregation edge.
+                // Each was classified under the guard the cascade already held, so there is
+                // nothing to re-check and no need to re-open the task here: `note_gc_collectible`
+                // spawned the garbage eagerly and `note_gc_root` buffered the new durable roots.
+                drop(ctx);
+                stats.discovered_roots.append(&mut job_roots.borrow_mut());
+
                 ControlFlow::Continue(())
             },
             GcStats::merge,
-        )
+        );
+
+        // Fold in the roots the shard scans found, plus those the cascade discovered
+        // (orphaned-but-not-collected children — anchored, so they just became durable roots).
+        // Deferred to here rather than passed into `gc_roots_refresh_and_age_out` so the scan never
+        // blocks the cascade.
+        //
+        // Both sets were observed **live during this pass**, so both `insert` `MostRecent`
+        // unconditionally rather than `or_insert`.
+        //
+        // Today the two are equivalent: the `retain` above ran first over the carried-forward map
+        // using the *same* `gc_is_root` predicate on the same storage under the same exclusion, so
+        // any id the scan reports as anchored was already promoted there, and ids not in the map
+        // have no entry for `or_insert` to preserve. `insert` is still what we want — it states
+        // "this root was observed live" directly instead of silently depending on that coincidence,
+        // so it stays correct if the retain is ever narrowed or the scan learns to report roots the
+        // retain skipped.
+        for id in stats.scanned_roots.drain(..) {
+            roots.insert(id, TtlCounter::MostRecent);
+        }
+        for id in stats.discovered_roots.drain(..) {
+            roots.insert(id, TtlCounter::MostRecent);
+        }
+
+        // Now drop the entries for tasks this pass actually collected.
+        // `gc_roots_refresh_and_age_out` deliberately kept every entry it merely *seeded*,
+        // which is what keeps the persisted set from losing a root that was seeded but
+        // turned out non-collectible; a collect is the only thing that removes one. A
+        // collected task is gone from the graph, so its entry would otherwise be a
+        // permanent stale key in the roots set.
+        //
+        // Read each root's `deleted` bit straight out of the storage map, rather than having the
+        // collect path record every id it deletes. Only collected *roots* can matter here (a
+        // non-root collect was never in the map), so this walks the roots map — a few hundred
+        // entries in a typical session — instead of allocating, merging, and re-scanning one id per
+        // collected task, which is unbounded in the size of the collected subtree. It is the same
+        // read `gc_roots_refresh_and_age_out` does for entries collected by an *earlier* pass; this
+        // is the after-the-pool half, covering the ones this pass just collected.
+        //
+        // `with_task` takes a shard *read* lock and reads one transient flag; the pool has drained,
+        // so nothing contends with it. A root that is not resident (a disk-only cross-session root
+        // this pass never restored) reads as `None` and is correctly kept — GC only ever
+        // soft-deletes a task it has made resident, so a non-resident root was not collected.
+        //
+        // Runs after the fold-ins so the two can't fight over an id. They are in fact disjoint (a
+        // cascade child is recorded as *either* spawned-and-collected *or* a discovered root, and a
+        // collected task fails `gc_is_root` so the scan won't report it), but ordering it this way
+        // means a collect always wins, which is the safe direction: the task no longer exists.
+        roots.retain(|&id, _| {
+            !self
+                .storage
+                .with_task(id, |storage| storage.is_gc_deleted())
+                .unwrap_or(false)
+        });
+
+        stats.gc_roots = roots.len();
+        stats.aged_out_roots = aged_out_seeds.len();
+
+        // Skip the write when nothing about the root set changed. This is only worth doing because
+        // `MostRecent` is stable: under the old scheme every live root was stamped with a fresh
+        // `now` each pass, so the map always differed and the write was unskippable. Now the steady
+        // state — same roots, all still live — compares equal and leaves the `GcRoots` key
+        // untouched. Comparing two small in-memory maps is far cheaper than the encode + write it
+        // avoids.
+        let roots_to_persist = (roots != roots_before).then(|| roots.into_iter().collect());
+        (stats, roots_to_persist)
+    }
+
+    /// The GC root TTL for this pass. Precedence: the per-backend test override
+    /// (`set_gc_root_ttl_for_testing`, race-free across parallel tests) → the
+    /// `TURBO_ENGINE_GC_ROOT_TTL_MS` env (for the e2e dogfood, where a process-global is fine) →
+    /// [`GC_ROOT_TTL`]. Read each call — GC runs rarely, so this is negligible.
+    fn gc_root_ttl(&self) -> Duration {
+        let override_ms = self.gc_root_ttl_override_ms.load(Ordering::Relaxed);
+        if override_ms != u64::MAX {
+            return Duration::from_millis(override_ms);
+        }
+        match std::env::var("TURBO_ENGINE_GC_ROOT_TTL_MS") {
+            Ok(v) => match v.parse::<u64>() {
+                Ok(ms) => Duration::from_millis(ms),
+                Err(_) => GC_ROOT_TTL,
+            },
+            Err(_) => GC_ROOT_TTL,
+        }
+    }
+
+    /// Wall-clock now as millis since the Unix epoch (saturating to 0 before the epoch, which can't
+    /// happen in practice). This is the backend layer, not a task-execution context, so
+    /// `SystemTime` is fine here (same as `snapshot_and_persist`).
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// Reconcile the carried-forward GC roots map, and return the ids of roots that have aged out
+    /// (gone un-anchored past the TTL) to seed collection.
+    ///
+    /// This only reclassifies entries already in the map; it deliberately does **not** take the
+    /// shard scan's freshly-discovered roots. It runs before the job pool, and making it wait for a
+    /// complete scan would put the scan back on the critical path — the thing interleaving exists
+    /// to avoid. It doesn't need them: the retain classifies each entry with the *same*
+    /// `gc_is_root` predicate the scan uses, so a resident still-root is refreshed here regardless
+    /// of whether the scan has reached its shard yet. `gc_collect` folds the scan's roots in with
+    /// `or_insert` after the pool drains, which only *adds* roots new to the map this session and
+    /// leaves the timestamps this retain refreshed alone.
+    ///
+    /// Each carried-forward entry is classified **without restoring** it (a non-inserting
+    /// `with_task`), which is both correct and the point — the roots we most want to age out are
+    /// the non-resident ones, and we must not pull them back into memory just to look:
+    /// - **resident and still a root** ([`TaskStorage::gc_is_root`]: `parent_count == 0 &&
+    ///   transient_ref_count > 0`) → [`TtlCounter::MostRecent`]. Using the *full* `gc_is_root`
+    ///   predicate — not just `transient_ref_count > 0` — is what stops a resident task that
+    ///   regained a persistent parent from being kept live forever as a stale "root" (it fails
+    ///   `gc_is_root`, so it goes stale and eventually ages out).
+    /// - **resident but no longer a root**, or **not resident** → not live: a non-resident task
+    ///   holds no `transient_ref_count` (transient state is in-memory only) and was not re-anchored
+    ///   this session (re-anchoring restores it), so it is correctly treated as orphaned. A
+    ///   `MostRecent` entry becomes [`TtlCounter::FirstStale`]`(now)` — but **only when
+    ///   `first_pass_of_session`**, since a single pass missing a root does not mean the session
+    ///   did. An already-stale entry keeps its timestamp, and once `now - since > TTL` it is
+    ///   returned as a collection seed (the aged-out path in `gc_collect` restores + re-validates
+    ///   it before collecting).
+    ///
+    /// **The map is monotone: this function never removes an entry.** An aged-out root is only
+    /// *seeded*; `gc_collect` removes it from the map after the collect job actually marked it
+    /// deleted. Removing it here instead would leak: the returned map is persisted as a whole-key
+    /// rewrite of the roots set, and a seed that is not collected (re-validated non-collectible, or
+    /// — once GC is interruptible — never reached) would be gone from the map while still existing
+    /// on disk. Nothing would ever re-add it: the resident scan only admits `gc_is_root` tasks
+    /// (`transient_ref_count > 0`), which an aged-out root by definition fails, and a **disk-only**
+    /// task isn't scanned at all. It would become unreachable from every GC enumeration path —
+    /// permanently untracked garbage.
+    ///
+    /// Using `gc_is_root` here — the same predicate the scan admits roots with — keeps membership
+    /// and refresh from drifting. Runs under the GC phase (exclusion), so the counts don't race
+    /// pins.
+    fn gc_roots_refresh_and_age_out(
+        &self,
+        map: &mut FxHashMap<TaskId, TtlCounter>,
+        now: u64,
+        first_pass_of_session: bool,
+    ) -> Vec<TaskId> {
+        let ttl_ms = self.gc_root_ttl().as_millis() as u64;
+
+        // Reconcile the carried-forward map (prior-session entries) first. Every entry is
+        // re-classified by the *same* `gc_is_root` predicate the scan uses, so a resident root that
+        // is still a root is promoted here — we don't need `resident_roots` to touch it.
+        let mut aged_out = Vec::new();
+        map.retain(|&id, counter| {
+            // Non-inserting: a non-resident root reads as `None` → not live (which is what we want;
+            // we don't restore disk-only orphans just to check them). A resident task is a
+            // still-live root only if it passes the full `gc_is_root` (parent_count 0 AND
+            // anchored), so a re-parented resident task fails here.
+            match self
+                .storage
+                .with_task(id, |t| (t.gc_is_root(), t.flags.deleted()))
+            {
+                // Already collected (soft-deleted, resident until the tombstone commit + hard
+                // delete). It is not a root any more and there is nothing left to collect, so drop
+                // the entry outright rather than letting it fall through to the stale branch —
+                // which would re-seed it every pass forever (the revalidation always rejects a
+                // deleted task) and keep a dead id in the persisted set. This is the one case where
+                // an entry leaves the map *here* rather than via the collected-ids removal in
+                // `gc_collect`: that removal only sees tasks **this** pass collected, and a task
+                // collected by an earlier pass in the same session is still resident when the next
+                // pass reads the map.
+                Some((_, true)) => return false,
+                // Live: (re)assert `MostRecent`. Unconditional, so this both keeps a live root live
+                // and *promotes* one that had started aging — a root re-requested after a stale
+                // session gets its clock cleared, not merely paused. Writing the same value for an
+                // already-`MostRecent` root is what makes a steady-state map byte-identical.
+                Some((true, false)) => {
+                    *counter = TtlCounter::MostRecent;
+                    return true;
+                }
+                // Resident but no longer a root, or not resident at all: fall through.
+                Some((false, false)) | None => {}
+            }
+            match *counter {
+                // Not live, and the previous session had it live. Start the clock — but only on the
+                // **first pass of this session**. GC runs on the snapshot cadence (many passes per
+                // session), and a live root can easily be missed by any single pass: it may be
+                // evicted, or simply not yet re-requested. Demoting on every pass would make the
+                // TTL measure idleness within a session rather than "was not live in a session",
+                // which is the property we actually want.
+                TtlCounter::MostRecent => {
+                    if first_pass_of_session {
+                        *counter = TtlCounter::FirstStale(now);
+                    }
+                }
+                // Already stale: leave the timestamp alone so the clock keeps running from when it
+                // first went stale, and seed it for collection once it is past the TTL.
+                // `now < since` (clock skew across sessions) is treated as not-yet-aged
+                // (saturating), never negative.
+                TtlCounter::FirstStale(since) => {
+                    if now.saturating_sub(since) > ttl_ms {
+                        aged_out.push(id);
+                    }
+                }
+            }
+            // Keep the entry either way — see the "monotone map" note in the doc comment. An
+            // aged-out root is only *seeded* for collection here; the entry is removed by
+            // `gc_collect` after the task is actually marked deleted.
+            true
+        });
+
+        aged_out
     }
 
     pub(super) fn gc_pin(&self, task: TaskId, turbo_tasks: &TurboTasks<TurboTasksBackend>) {
@@ -168,6 +654,23 @@ impl TurboTasksBackend {
     pub fn gc_for_testing(&self, turbo_tasks: &TurboTasks<TurboTasksBackend>) -> usize {
         let _serialize = self.snapshot_in_progress.lock();
         let _gc_phase = self.snapshot_coord.begin_gc();
-        self.gc_collect(turbo_tasks).collected
+        let (stats, roots) = self.gc_collect(turbo_tasks);
+
+        // Persist the roots map this pass produced. Production does it via the `into_snapshot`
+        // handoff; this hook has no snapshot, so without an explicit write the pass's roots work
+        // would be computed and thrown away. That matters because the pass also *consumed* the
+        // session's one demotion opportunity (`first_gc_pass_of_session`): dropping the result
+        // would leave a root that went stale this session still marked `MostRecent`, and no later
+        // pass in this session would demote it again.
+        if let Some(roots) = roots
+            && let Err(err) = self.backing_storage.save_snapshot(
+                Vec::new(),
+                Some(roots),
+                Vec::<Vec<SnapshotItem>>::new(),
+            )
+        {
+            panic!("gc_for_testing: failed to persist GC roots: {err:?}");
+        }
+        stats.collected
     }
 }
