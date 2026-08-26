@@ -7,10 +7,12 @@ type SendMessage = (msg: any) => void
 export type WebSocketMessage =
   | {
       type: 'turbopack-connected'
+      data: { hmrHash: string }
     }
   | {
       type: 'turbopack-message'
       data: Record<string, any>
+      hmrHash: string
     }
 
 export type ClientOptions = {
@@ -23,6 +25,8 @@ export type ClientOptions = {
 export const TURBOPACK_CHUNK_UPDATE_LISTENERS_GLOBAL =
   'TURBOPACK_CHUNK_UPDATE_LISTENERS'
 
+let hmrHash: string | undefined
+
 export function connect({
   addMessageListener,
   sendMessage,
@@ -32,9 +36,13 @@ export function connect({
   addMessageListener((msg) => {
     switch (msg.type) {
       case 'turbopack-connected':
+        if (hmrHash === undefined) {
+          hmrHash = msg.data.hmrHash
+        }
         handleSocketConnected(sendMessage)
         break
       default:
+        hmrHash = msg.hmrHash
         try {
           if (Array.isArray(msg.data)) {
             for (let i = 0; i < msg.data.length; i++) {
@@ -108,6 +116,7 @@ function subscribeToUpdates(
   sendJSON(sendMessage, {
     type: 'turbopack-subscribe',
     ...resource,
+    hmrHash,
   })
 
   return () => {

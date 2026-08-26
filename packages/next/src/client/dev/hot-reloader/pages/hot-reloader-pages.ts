@@ -376,6 +376,7 @@ function processMessage(message: HmrMessageSentToBrowser) {
         listener({
           type: HMR_MESSAGE_SENT_TO_BROWSER.TURBOPACK_MESSAGE,
           data: message.data,
+          hmrHash: message.hmrHash,
         })
       }
       if (RuntimeErrorHandler.hadRuntimeError) {

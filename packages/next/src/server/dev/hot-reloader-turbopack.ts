@@ -913,6 +913,7 @@ export async function createHotReloaderTurbopack(
         sendToClient(client, {
           type: HMR_MESSAGE_SENT_TO_BROWSER.TURBOPACK_MESSAGE,
           data: state.turbopackUpdates,
+          hmrHash: String(hmrHash),
         })
         state.turbopackUpdates.length = 0
       }
@@ -1575,6 +1576,16 @@ export async function createHotReloaderTurbopack(
           // Turbopack messages
           switch (parsedData.type) {
             case 'turbopack-subscribe':
+              if (
+                parsedData.hmrHash !== undefined &&
+                parsedData.hmrHash !== String(hmrHash)
+              ) {
+                sendToClient(client, {
+                  type: HMR_MESSAGE_SENT_TO_BROWSER.RELOAD_PAGE,
+                  data: 'HMR hash mismatch',
+                })
+                break
+              }
               subscribeToClientHmrEvents(client, parsedData.path)
               break
 
@@ -1591,7 +1602,7 @@ export async function createHotReloaderTurbopack(
 
         const turbopackConnectedMessage: TurbopackConnectedMessage = {
           type: HMR_MESSAGE_SENT_TO_BROWSER.TURBOPACK_CONNECTED,
-          data: { sessionId },
+          data: { sessionId, hmrHash: String(hmrHash) },
         }
         sendToClient(client, turbopackConnectedMessage)
 
