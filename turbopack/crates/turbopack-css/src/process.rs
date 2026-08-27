@@ -499,24 +499,22 @@ async fn process_content(
         flags,
         css_modules: match ty {
             CssModuleType::Module => Some(lightningcss::css_modules::Config {
-                pattern: if module_css_debuggable_idents {
-                    Pattern {
-                        segments: smallvec![
+                pattern: Pattern {
+                    segments: if module_css_debuggable_idents {
+                        smallvec![
                             Segment::Name,
                             Segment::Literal(Cow::Borrowed("__")),
                             Segment::Hash,
                             Segment::Literal(Cow::Borrowed("__")),
                             Segment::Local,
-                        ],
-                    }
-                } else {
-                    Pattern {
-                        segments: smallvec![
+                        ]
+                    } else {
+                        smallvec![
                             Segment::Hash,
                             Segment::Literal(Cow::Borrowed("_")),
                             Segment::Local,
-                        ],
-                    }
+                        ]
+                    },
                 },
                 dashed_idents: false,
                 grid: false,

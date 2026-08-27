@@ -285,7 +285,7 @@ impl ConfiguredModuleType {
                 environment,
                 lightningcss_features,
                 // This is global CSS, so the CSS Module naming pattern is unused.
-                module_css_debuggable_idents: true,
+                module_css_debuggable_idents: false,
             }),
             ConfiguredModuleType::CssModule => ModuleRuleEffect::ModuleType(ModuleType::CssModule),
             ConfiguredModuleType::Json => {
