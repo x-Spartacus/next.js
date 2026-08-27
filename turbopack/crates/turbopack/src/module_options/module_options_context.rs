@@ -297,7 +297,7 @@ pub struct EcmascriptOptionsContext {
 }
 
 #[turbo_tasks::value(shared)]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CssOptionsContext {
     /// This skips `GlobalCss` and `ModuleCss` module assets from being
     /// generated in the module graph, generating only `Css` module assets.
@@ -317,10 +317,23 @@ pub struct CssOptionsContext {
     /// User-specified lightningcss feature flags (include/exclude bitmasks).
     pub lightningcss_features: turbopack_css::LightningCssFeatureFlags,
 
-    /// Whether production CSS Module class names should be generated.
-    pub production: bool,
+    /// Include the file name in CSS Module class names for easier debugging. Defaults to true.
+    pub module_css_debuggable_idents: bool,
 
     pub placeholder_for_future_extensions: (),
+}
+
+impl Default for CssOptionsContext {
+    fn default() -> Self {
+        Self {
+            enable_raw_css: false,
+            source_maps: Default::default(),
+            module_css_condition: None,
+            lightningcss_features: Default::default(),
+            module_css_debuggable_idents: true,
+            placeholder_for_future_extensions: (),
+        }
+    }
 }
 
 #[turbo_tasks::value_impl]

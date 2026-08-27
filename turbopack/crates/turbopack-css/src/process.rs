@@ -369,7 +369,7 @@ pub async fn parse_css(
     ty: CssModuleType,
     environment: Option<ResolvedVc<Environment>>,
     feature_flags: LightningCssFeatureFlags,
-    production: bool,
+    module_css_debuggable_idents: bool,
 ) -> Result<Vc<ParseCssResult>> {
     let span = tracing::info_span!(
         "parse css",
@@ -395,7 +395,7 @@ pub async fn parse_css(
                             ty,
                             environment,
                             feature_flags,
-                            production,
+                            module_css_debuggable_idents,
                         )
                         .await?
                     }
@@ -468,7 +468,7 @@ async fn process_content(
     ty: CssModuleType,
     environment: Option<ResolvedVc<Environment>>,
     feature_flags: LightningCssFeatureFlags,
-    production: bool,
+    module_css_debuggable_idents: bool,
 ) -> Result<Vc<ParseCssResult>> {
     #[allow(clippy::needless_lifetimes)]
     fn without_warnings<'i>(config: ParserOptions<'i>) -> ParserOptions<'static> {
@@ -499,21 +499,21 @@ async fn process_content(
         flags,
         css_modules: match ty {
             CssModuleType::Module => Some(lightningcss::css_modules::Config {
-                pattern: if production {
-                    Pattern {
-                        segments: smallvec![
-                            Segment::Hash,
-                            Segment::Literal(Cow::Borrowed("_")),
-                            Segment::Local,
-                        ],
-                    }
-                } else {
+                pattern: if module_css_debuggable_idents {
                     Pattern {
                         segments: smallvec![
                             Segment::Name,
                             Segment::Literal(Cow::Borrowed("__")),
                             Segment::Hash,
                             Segment::Literal(Cow::Borrowed("__")),
+                            Segment::Local,
+                        ],
+                    }
+                } else {
+                    Pattern {
+                        segments: smallvec![
+                            Segment::Hash,
+                            Segment::Literal(Cow::Borrowed("_")),
                             Segment::Local,
                         ],
                     }
