@@ -24,24 +24,24 @@
 }
 
 /* [project]/turbopack/crates/turbopack-tests/tests/snapshot/css/css/input/node_modules/foo/style.module.css [test] (css) */
-.CEkn7G_foo-module-style {
+.style-module__CEkn7G__foo-module-style {
   color: #00f;
 }
 
 /* [project]/turbopack/crates/turbopack-tests/tests/snapshot/css/css/input/style.module.css [test] (css) */
-.Iu_hLa_module-style {
+.style-module__Iu_hLa__module-style {
   color: #f0f;
 }
 
-.Iu_hLa_module-style > h1, .Iu_hLa_module-style + .Iu_hLa_inner {
+.style-module__Iu_hLa__module-style > h1, .style-module__Iu_hLa__module-style + .style-module__Iu_hLa__inner {
   background: purple;
 }
 
-.Iu_hLa_composed-module-style {
+.style-module__Iu_hLa__composed-module-style {
   color: green;
 }
 
-.Iu_hLa_another-composed-module-style {
+.style-module__Iu_hLa__another-composed-module-style {
   color: #ff0;
 }
 

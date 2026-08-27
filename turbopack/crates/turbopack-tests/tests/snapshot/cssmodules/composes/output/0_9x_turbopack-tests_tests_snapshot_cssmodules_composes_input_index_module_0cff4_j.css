@@ -1,10 +1,10 @@
 /* [project]/turbopack/crates/turbopack-tests/tests/snapshot/cssmodules/composes/input/index.module.css [test] (css) */
-.H6xp9G_className {
+.index-module__H6xp9G__className {
   color: #ff0;
   background: red;
 }
 
-.H6xp9G_subClass {
+.index-module__H6xp9G__subClass {
   background: #00f;
 }
 

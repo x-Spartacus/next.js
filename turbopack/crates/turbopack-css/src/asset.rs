@@ -43,6 +43,7 @@ pub struct CssModule {
     ty: CssModuleType,
     environment: Option<ResolvedVc<Environment>>,
     lightningcss_features: LightningCssFeatureFlags,
+    production: bool,
     /// The path of `source`, precomputed so that `ResolveOrigin::origin_path` is synchronous.
     origin_path: FileSystemPath,
 }
@@ -58,6 +59,7 @@ impl CssModule {
         import_context: Option<ResolvedVc<ImportContext>>,
         environment: Option<ResolvedVc<Environment>>,
         lightningcss_features: LightningCssFeatureFlags,
+        production: bool,
     ) -> Result<Vc<Self>> {
         Ok(Self::cell(CssModule {
             origin_path: source.ident().await?.path.clone(),
@@ -67,6 +69,7 @@ impl CssModule {
             ty,
             environment,
             lightningcss_features,
+            production,
         }))
     }
 
@@ -90,6 +93,7 @@ impl ParseCss for CssModule {
             this.ty,
             this.environment.as_deref().copied(),
             this.lightningcss_features,
+            this.production,
         ))
     }
 }

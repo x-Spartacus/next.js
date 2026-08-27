@@ -317,6 +317,9 @@ pub struct CssOptionsContext {
     /// User-specified lightningcss feature flags (include/exclude bitmasks).
     pub lightningcss_features: turbopack_css::LightningCssFeatureFlags,
 
+    /// Whether production CSS Module class names should be generated.
+    pub production: bool,
+
     pub placeholder_for_future_extensions: (),
 }
 
