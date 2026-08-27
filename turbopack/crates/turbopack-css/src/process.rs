@@ -1,9 +1,12 @@
-use std::sync::{Arc, RwLock};
+use std::{
+    borrow::Cow,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use lightningcss::{
-    css_modules::{CssModuleExport, Pattern},
+    css_modules::{CssModuleExport, Pattern, Segment},
     stylesheet::{
         MinifyOptions, ParserFlags, ParserOptions, PrinterOptions, StyleSheet, ToCssResult,
     },
@@ -14,6 +17,7 @@ use lightningcss::{
     visitor::Visit,
 };
 use rustc_hash::FxHashMap;
+use smallvec::smallvec;
 use swc_core::base::sourcemap::SourceMapBuilder;
 use tracing::Instrument;
 use turbo_rcstr::{RcStr, rcstr};
@@ -492,7 +496,13 @@ async fn process_content(
         flags,
         css_modules: match ty {
             CssModuleType::Module => Some(lightningcss::css_modules::Config {
-                pattern: Pattern::default(),
+                pattern: Pattern {
+                    segments: smallvec![
+                        Segment::Hash,
+                        Segment::Literal(Cow::Borrowed("_")),
+                        Segment::Local,
+                    ],
+                },
                 dashed_idents: false,
                 grid: false,
                 container: false,
