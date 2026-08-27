@@ -31,6 +31,8 @@ pub struct ChunkListVersion {
     pub by_merger: FxIndexMap<ResolvedVc<Box<dyn VersionedContentMerger>>, VersionTraitRef>,
 }
 
+// `id` is a hash over every tracked chunk version, so comparing it is equivalent to comparing
+// the maps, which hold `VersionTraitRef`s that are not structurally comparable.
 impl PartialEq for ChunkListVersion {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
