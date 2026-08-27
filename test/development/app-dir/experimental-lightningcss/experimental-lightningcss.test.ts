@@ -17,10 +17,8 @@ describe('experimental-lightningcss with default mode', () => {
 
       // lightningcss produces different class names in turbo mode
       if (isTurbopack) {
-        // swc_css does not include `-module` in the class name, while lightningcss does.
-        expect($('p').attr('class')).toBe(
-          'search-keyword style-module__hlQ3RG__blue'
-        )
+        // Turbopack uses Lightning CSS's default filename hash and local name pattern.
+        expect($('p').attr('class')).toBe('search-keyword hlQ3RG_blue')
       } else {
         // We remove hash from the class name in test mode using env var because it is not deterministic.
         expect($('p').attr('class')).toBe('search-keyword style-module__blue')

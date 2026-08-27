@@ -22,7 +22,6 @@ parcel_selectors = { workspace = true }
 parcel_sourcemap = "2.1.1"
 rustc-hash = { workspace = true }
 serde = { workspace = true }
-smallvec = { workspace = true }
 swc_core = { workspace = true, features = [
   "ecma_ast",
   "common",

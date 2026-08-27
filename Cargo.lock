@@ -10532,7 +10532,6 @@ dependencies = [
  "parcel_sourcemap",
  "rustc-hash 2.1.1",
  "serde",
- "smallvec",
  "swc_core",
  "tokio",
  "tracing",
